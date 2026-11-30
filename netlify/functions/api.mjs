@@ -433,10 +433,15 @@ async function computeKoth(upto) {
 }
 
 async function getKoth(upto) {
+  const league = await readJSON("league", null);
+  const final = league && league.kothFinal;
+  // Once KOTH is settled, the board freezes at the clinching week — the winner
+  // shouldn't get eliminated later for not picking a game that no longer matters.
+  const limit = final && final.week ? Math.min(upto, final.week) : upto;
   const memo = await readJSON("koth:memo", null);
-  if (memo && memo.upto === upto && Date.now() - memo.at < 60_000) return memo.data;
-  const data = await computeKoth(upto);
-  await writeJSON("koth:memo", { at: Date.now(), upto, data });
+  if (memo && memo.upto === limit && Date.now() - memo.at < 60_000) return memo.data;
+  const data = await computeKoth(limit);
+  await writeJSON("koth:memo", { at: Date.now(), upto: limit, data });
   return data;
 }
 
@@ -490,6 +495,8 @@ export default async (req) => {
         return await handleState(url);
       case "season":
         return await handleSeason();
+      case "summary":
+        return await handleSummary();
       case "setup":
         return await handleSetup(body);
       case "login":
@@ -574,6 +581,8 @@ async function handleState(url) {
       koth: p.koth !== false,
     })),
     kothSealed: sealed,
+    payouts: Array.isArray(league.payouts) ? league.payouts : [],
+    kothFinal: league.kothFinal || null,
     kothRevealAt: revealAt,
     slate: {
       gameIds: weekDoc.gameIds,
@@ -815,6 +824,68 @@ async function broadcast({ title, body, url }) {
   }
 
   return { sent, attempted: targets.length, pruned: [...dead.values()].flat().length };
+}
+
+/* ------------------------------ summary ---------------------------- */
+/* A plain-text season report: every week's records, who missed, and the
+   worst record on the board that week. Deliberately terse so it survives
+   being read by anything. */
+
+async function handleSummary() {
+  const league = await getLeague();
+  const players = (await getPlayers()).filter((p) => p.active !== false);
+  const upto = Math.min(MAX_WEEK, Math.max(1, Number(league.currentWeek) || 1));
+  const out = [
+    `season=${SEASON} currentWeek=${league.currentWeek} players=${players.length}`,
+    `names ${players.map((p) => `${p.id}=${p.name}`).join(" ")}`,
+  ];
+
+  for (let w = 1; w <= upto; w++) {
+    const { doc, games } = await loadWeek(w);
+    if (!doc.published || !doc.gameIds.length) continue;
+    const slate = games.filter((g) => doc.gameIds.includes(g.id));
+    if (!slate.length) continue;
+    const complete = slate.every((g) => g.state === "final");
+    const picks = await getPicks(w);
+
+    const recs = [];
+    const missing = [];
+    for (const p of players) {
+      const entry = picks[p.id];
+      if (!entry) {
+        missing.push(p.id);
+        continue;
+      }
+      let ww = 0, ll = 0, tt = 0;
+      for (const g of slate) {
+        if (g.state !== "final" || g.spreadHome === null) continue;
+        const pick = entry.picks[g.id];
+        if (!pick) continue;
+        const m = g.homeScore + g.spreadHome - g.awayScore;
+        if (m === 0) tt++;
+        else if ((m > 0 ? g.home : g.away) === pick) ww++;
+        else ll++;
+      }
+      recs.push({ id: p.id, w: ww, l: ll, t: tt, pts: ww + tt * 0.5 });
+    }
+
+    const worst =
+      complete && recs.length
+        ? recs.reduce((a, b) => (b.pts < a.pts || (b.pts === a.pts && b.w < a.w) ? b : a))
+        : null;
+
+    out.push(
+      `W${w} complete=${complete ? "yes" : "no"} slate=${slate.length} missing=${
+        missing.join(",") || "none"
+      } worst=${worst ? `${worst.w}-${worst.l}-${worst.t}` : "n/a"}`
+    );
+    out.push(`W${w} recs ${recs.map((r) => `${r.id}:${r.w}-${r.l}-${r.t}`).join(" ")}`);
+  }
+
+  return new Response(out.join("\n"), {
+    status: 200,
+    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+  });
 }
 
 /* ------------------------------- mine ------------------------------ */
@@ -1071,6 +1142,78 @@ async function handleAdmin(body) {
     const targets = await listSubs();
     const players = new Set(targets.map((t) => t.playerId));
     return json({ ok: true, devices: targets.length, players: players.size });
+  }
+
+  /* Prizes the commissioner has paid out — KOTH, season-long, anything else.
+     Free-form so the amount is whatever the pot actually came to. */
+  /* Declare KOTH over. The server finds the latest week at which the named
+     winner was still standing and freezes the board there. */
+  if (action === "closeKoth") {
+    const players = await getPlayers();
+    const player = players.find((p) => p.id === body.playerId);
+    if (!player) return fail("No such player.");
+    const league = await getLeague();
+    const upto = Math.min(MAX_WEEK, Math.max(1, Number(league.currentWeek) || 1));
+
+    let found = 0;
+    for (let w = upto; w >= 1; w--) {
+      const state = await computeKoth(w);
+      const info = state[player.id];
+      if (!info || !info.alive || info.excluded) continue;
+      // Last one standing means exactly that — nobody else left alive.
+      const others = Object.entries(state).filter(
+        ([id, k]) => id !== player.id && k.alive && !k.excluded
+      );
+      if (!others.length) {
+        found = w;
+        break;
+      }
+    }
+    if (!found)
+      return fail(
+        `${player.name} was never the last one standing. Check the Still standing board.`
+      );
+
+    league.kothFinal = { playerId: player.id, week: found, at: Date.now() };
+    await writeJSON("league", league);
+    await dropKothMemo();
+    return json({ ok: true, winner: player.name, week: found });
+  }
+
+  if (action === "reopenKoth") {
+    const league = await getLeague();
+    delete league.kothFinal;
+    await writeJSON("league", league);
+    await dropKothMemo();
+    return json({ ok: true });
+  }
+
+  if (action === "addPayout") {
+    const players = await getPlayers();
+    if (!players.some((p) => p.id === body.playerId)) return fail("No such player.");
+    const amount = Math.round(Number(body.amount));
+    if (!Number.isFinite(amount) || amount === 0) return fail("Give the prize an amount.");
+    if (Math.abs(amount) > 1_000_000) return fail("That amount isn't plausible.");
+    const league = await getLeague();
+    league.payouts = Array.isArray(league.payouts) ? league.payouts : [];
+    league.payouts.push({
+      id: `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      playerId: body.playerId,
+      label: String(body.label || "Prize").trim().slice(0, 40) || "Prize",
+      amount,
+      at: Date.now(),
+    });
+    await writeJSON("league", league);
+    return json({ ok: true, payouts: league.payouts });
+  }
+
+  if (action === "removePayout") {
+    const league = await getLeague();
+    league.payouts = (Array.isArray(league.payouts) ? league.payouts : []).filter(
+      (p) => p.id !== body.payoutId
+    );
+    await writeJSON("league", league);
+    return json({ ok: true, payouts: league.payouts });
   }
 
   if (action === "setKothIn") {
