@@ -998,6 +998,7 @@
 
     view.innerHTML = `
       ${leader}
+      ${scenarioPanel()}
       <section class="section">
         <div class="section-head"><h2>Week ${d.week} board</h2><span class="eyebrow">W-L-T · push = half</span></div>
         ${table}
@@ -1012,6 +1013,135 @@
     wireReveals();
   }
 
+  /* ---------------------------- scenarios --------------------------- */
+  /* Between the late-afternoon finals and the night kickoff, the week comes
+     down to one or two games. Enumerate them and say who wins in each case. */
+
+  function scenarioPanel() {
+    const d = S.data;
+    const slate = slateOf(d);
+    if (!d.slate.published || slate.length < 2) return "";
+
+    const left = slate.filter((g) => g.state !== "final");
+    // Only once everything else is in the books, and only before they start.
+    if (!left.length || left.length > 2) return "";
+    if (!left.every((g) => g.state === "pre")) return "";
+    if (!slate.some((g) => g.state === "final")) return "";
+
+    const players = d.players.filter((p) => p.active && d.picks[p.id]);
+    if (players.length < 2) return "";
+
+    const decided = slate.filter((g) => g.state === "final");
+
+    // Each remaining game resolves to one side covering.
+    const combos = [];
+    const walk = (i, acc) => {
+      if (i === left.length) return combos.push(acc.slice());
+      for (const team of [left[i].away, left[i].home]) {
+        acc.push(team);
+        walk(i + 1, acc);
+        acc.pop();
+      }
+    };
+    walk(0, []);
+
+    const outcomeWinners = combos.map((combo) => {
+      const rows = players
+        .map((p) => {
+          const entry = d.picks[p.id];
+          let w = 0,
+            l = 0,
+            t = 0,
+            lockResult = "none";
+          const grade = (g, covering) => {
+            const pick = entry.picks[g.id];
+            if (!pick) return;
+            const res = covering === null ? "push" : pick === covering ? "win" : "loss";
+            if (res === "win") w++;
+            else if (res === "loss") l++;
+            else t++;
+            if (entry.lock === g.id) lockResult = res;
+          };
+          for (const g of decided) {
+            const m = coverMargin(g);
+            grade(g, m === null ? null : m === 0 ? null : m > 0 ? g.home : g.away);
+          }
+          left.forEach((g, i) => grade(g, combo[i]));
+          return { p, rec: { w, l, t, pts: w + t * 0.5, lockResult } };
+        })
+        .sort(
+          (a, b) =>
+            b.rec.pts - a.rec.pts ||
+            lockRank(b.rec.lockResult) - lockRank(a.rec.lockResult) ||
+            a.p.name.localeCompare(b.p.name)
+        );
+      const top = rows[0];
+      const winners = rows.filter(
+        (r) => r.rec.pts === top.rec.pts && lockRank(r.rec.lockResult) === lockRank(top.rec.lockResult)
+      );
+      return { combo, winners, top };
+    });
+
+    const names = (ws) =>
+      ws.length <= 2
+        ? ws.map((w) => esc(w.p.name)).join(" & ")
+        : `${ws
+            .slice(0, 2)
+            .map((w) => esc(w.p.name))
+            .join(", ")} +${ws.length - 2}`;
+    const canWin = new Set();
+    outcomeWinners.forEach((o) => o.winners.forEach((w) => canWin.add(w.p.id)));
+    const clinched = [...canWin].length === 1 && outcomeWinners.every((o) => o.winners.length === 1);
+
+    const pushRisk = left.filter((g) => g.spreadHome !== null && g.spreadHome % 1 === 0);
+
+    return `<section class="section">
+      <div class="section-head"><div><p class="eyebrow">Still to play</p><h2>What's left</h2></div>
+        <span class="eyebrow">${left.length} game${left.length > 1 ? "s" : ""}</span></div>
+      ${
+        clinched
+          ? `<div class="banner info"><strong>${names(
+              outcomeWinners[0].winners
+            )}</strong> has the week won no matter what happens tonight.</div>`
+          : `<div class="banner info">${canWin.size} ${
+              canWin.size === 1 ? "player" : "players"
+            } can still take the week: ${[...canWin]
+              .map((id) => esc((d.players.find((p) => p.id === id) || {}).name || id))
+              .join(", ")}.</div>`
+      }
+      <div class="panel"><div class="table-wrap"><table>
+        <thead><tr>${left
+          .map((g) => `<th>${g.away} @ ${g.home}</th>`)
+          .join("")}<th>Takes the week</th><th class="num">Record</th></tr></thead>
+        <tbody>${outcomeWinners
+          .map(
+            (o) => `<tr>${o.combo
+              .map(
+                (team, i) =>
+                  `<td><strong>${team}</strong> <span style="color:var(--ink-3)">${esc(
+                    lineFor(left[i], team)
+                  )}</span></td>`
+              )
+              .join("")}
+            <td class="name">${names(o.winners)}</td>
+            <td class="num">${o.top.rec.w}-${o.top.rec.l}${
+              o.top.rec.t ? `-${o.top.rec.t}` : ""
+            }</td></tr>`
+          )
+          .join("")}</tbody>
+      </table></div></div>
+      <p class="note">Each row is one way the remaining ${
+        left.length > 1 ? "games" : "game"
+      } can cover. Ties on record break on Lock of the Week, and anyone still level after that shares the week.${
+      pushRisk.length
+        ? ` ${pushRisk
+            .map((g) => `${g.away}@${g.home}`)
+            .join(" and ")} sits on a whole number, so a push is possible and isn't shown here.`
+        : ""
+    }</p>
+    </section>`;
+  }
+
   function kothBoard() {
     const d = S.data;
     if (!d.koth) return "";
@@ -1020,6 +1150,8 @@
     const alive = players.filter((p) => kothAliveFor(d.koth[p.id], d.week + 1));
     const sealed = Boolean(d.kothSealed);
     const meId = S.me && S.me.playerId;
+    const final = d.kothFinal;
+    const champ = final && d.players.find((p) => p.id === final.playerId);
 
     const rows = players
       .map((p) => {
@@ -1047,10 +1179,21 @@
     return `<section class="section">
       <div class="section-head"><div><p class="eyebrow">King of the Hill${
         sealed ? " · sealed" : ""
-      }</p><h2>Still standing</h2></div>
-        <span class="pill alive">${alive.length} alive</span></div>
+      }</p><h2>${champ ? "Won" : "Still standing"}</h2></div>
+        <span class="pill alive">${
+          champ ? `${esc(champ.name)} · W${final.week}` : `${alive.length} alive`
+        }</span></div>
       ${
-        sealed
+        champ
+          ? `<div class="banner info"><strong>${esc(
+              champ.name
+            )}</strong> won King of the Hill — last one standing in Week ${
+              final.week
+            }. The board is frozen there.</div>`
+          : ""
+      }
+      ${
+        sealed && !champ
           ? `<div class="banner info">KOTH picks stay hidden until kickoff${
               d.kothRevealAt ? ` at ${esc(kickoffLabel(d.kothRevealAt))}` : ""
             }. You can see who's in, not what they took.</div>`
@@ -1126,9 +1269,14 @@
 
     const players = d.players.filter((p) => p.active);
     const totals = new Map(
-      players.map((p) => [p.id, { w: 0, l: 0, t: 0, weeks: 0, lockW: 0, lockL: 0, played: 0 }])
+      players.map((p) => [
+        p.id,
+        { w: 0, l: 0, t: 0, weeks: 0, lockW: 0, lockL: 0, played: 0, defaults: 0 },
+      ])
     );
     const weekRows = [];
+    // League-wide ATS counts only real picks, never a defaulted record.
+    const leagueActual = { w: 0, l: 0, t: 0 };
 
     for (const wk of S.season) {
       const slate = wk.games.filter((g) => wk.gameIds.includes(g.id));
@@ -1136,15 +1284,38 @@
       const rows = rankPlayers(players, wk.picks, slate);
       const winners = weekWinners(rows);
       const done = slate.every((g) => g.state === "final");
-      weekRows.push({ week: wk.week, winners, rows, done });
+
+      // House rule: miss a week and you take that week's worst record. Worst
+      // means fewest points; a tie on points breaks to fewest wins.
+      const entered = rows.filter((r) => r.entry);
+      const worst =
+        done && entered.length
+          ? entered.reduce((a, b) =>
+              b.rec.pts < a.rec.pts || (b.rec.pts === a.rec.pts && b.rec.w < a.rec.w) ? b : a
+            ).rec
+          : null;
+
+      weekRows.push({ week: wk.week, winners, rows, done, worst });
 
       for (const r of rows) {
-        if (!r.entry) continue;
         const t = totals.get(r.player.id);
+        if (!r.entry) {
+          // No entry in a finished week: inherit the worst record on the board.
+          if (worst) {
+            t.w += worst.w;
+            t.l += worst.l;
+            t.t += worst.t;
+            t.defaults++;
+          }
+          continue;
+        }
         t.w += r.rec.w;
         t.l += r.rec.l;
         t.t += r.rec.t;
         t.played++;
+        leagueActual.w += r.rec.w;
+        leagueActual.l += r.rec.l;
+        leagueActual.t += r.rec.t;
         if (r.rec.lockResult === "win") t.lockW++;
         if (r.rec.lockResult === "loss") t.lockL++;
         // Co-winners split the week, so a shared week is worth half each.
@@ -1162,10 +1333,7 @@
           a.p.name.localeCompare(b.p.name)
       );
 
-    const league = standing.reduce(
-      (acc, s) => ({ w: acc.w + s.t.w, l: acc.l + s.t.l, t: acc.t + s.t.t }),
-      { w: 0, l: 0, t: 0 }
-    );
+    const league = leagueActual;
     const totalPicks = league.w + league.l + league.t;
     const meId = S.me && S.me.playerId;
 
@@ -1184,7 +1352,13 @@
             <td class="rank">${i + 1}</td>
             <td class="name"><span class="name-cell">${avatarHtml(s.p, "sm")}<span>${esc(
               s.p.name
-            )}</span></span></td>
+            )}</span>${
+              s.t.defaults
+                ? `<span class="pill push" title="Weeks with no entry, defaulted to that week's worst record">${
+                    s.t.defaults
+                  } default${s.t.defaults > 1 ? "s" : ""}</span>`
+                : ""
+            }</span></td>
             <td class="num">${s.t.w}-${s.t.l}${s.t.t ? `-${s.t.t}` : ""}</td>
             <td class="num">${pct(s.t.w, s.t.l, s.t.t)}</td>
             <td class="num">${fmtWins(s.t.weeks)}</td>
@@ -1202,7 +1376,23 @@
             }</td></tr>`;
           })
           .join("")}</tbody></table></div></div>
-        <p class="note"><strong>Wins</strong> is weeks won. Tie the week and match on Lock of the Week and the week is split evenly — two share it and it's half a win each, four share it and it's a quarter.</p>`;
+        <p class="note"><strong>Wins</strong> is weeks won. Tie the week and match on Lock of the Week and the week is split evenly — two share it and it's half a win each, four share it and it's a quarter.</p>
+        ${
+          standing.some((s) => s.t.defaults)
+            ? `<p class="note"><strong>Defaults:</strong> ${standing
+                .filter((s) => s.t.defaults)
+                .map((s) => {
+                  const weeks = weekRows
+                    .filter((w) => w.worst && !w.rows.find((r) => r.player.id === s.p.id).entry)
+                    .map((w) => `W${w.week} ${w.worst.w}-${w.worst.l}${
+                      w.worst.t ? `-${w.worst.t}` : ""
+                    }`)
+                    .join(", ");
+                  return `${esc(s.p.name)} — ${weeks}`;
+                })
+                .join(" · ")}. Miss a week and you take that week's worst record on the board.</p>`
+            : ""
+        }`;
 
     const winnersList = weekRows.length
       ? `<div class="panel"><div class="table-wrap"><table>
@@ -1272,6 +1462,10 @@
   const WEEK_WIN = 280;
 
   function earnedStatus(standing, koth) {
+    const payouts = (S.data && S.data.payouts) || [];
+    const prizeFor = (id) =>
+      payouts.filter((p) => p.playerId === id).reduce((t, p) => t + Number(p.amount || 0), 0);
+
     const rows = standing
       .map((s) => {
         const k = koth[s.p.id];
@@ -1279,7 +1473,17 @@
         const buybacks = Math.max(0, (k && k.entriesUsed ? k.entriesUsed : 1) - 1);
         const base = -POOL_BUYIN - (inKoth ? KOTH_BUYIN : 0) - buybacks * KOTH_BUYIN;
         const won = Math.round(s.t.weeks * WEEK_WIN);
-        return { p: s.p, base, won, weeks: s.t.weeks, buybacks, inKoth, total: base + won };
+        const prize = prizeFor(s.p.id);
+        return {
+          p: s.p,
+          base,
+          won,
+          prize,
+          weeks: s.t.weeks,
+          buybacks,
+          inKoth,
+          total: base + won + prize,
+        };
       })
       .sort((a, b) => b.total - a.total || a.p.name.localeCompare(b.p.name));
 
@@ -1320,8 +1524,8 @@
             .join("")}
         </div>
         <div class="table-wrap"><table class="mini">
-          <thead><tr><th>Player</th><th class="num">Buy-in</th>
-            <th class="num">Won</th><th class="num">Net</th></tr></thead>
+          <thead><tr><th>Player</th><th class="num">In</th>
+            <th class="num">Won</th><th class="num">Prize</th><th class="num">Net</th></tr></thead>
           <tbody>${rows
             .map(
               (r) => `<tr><td class="name">${esc(r.p.name)}${
@@ -1329,13 +1533,26 @@
               }${r.inKoth ? "" : ' <span class="pill">no KOTH</span>'}</td>
               <td class="num">${r.base}</td>
               <td class="num">${r.won ? `+${r.won}` : "0"}</td>
+              <td class="num ${r.prize ? "pos" : ""}">${r.prize ? `+${r.prize}` : "—"}</td>
               <td class="num ${r.total < 0 ? "neg" : "pos"}">${r.total > 0 ? "+" : ""}${r.total}</td></tr>`
             )
             .join("")}</tbody>
         </table></div>
       </div>
       <p class="note">Everyone is out ${POOL_BUYIN} for the pool, plus ${KOTH_BUYIN} for a KOTH entry and another ${KOTH_BUYIN} for a buyback. A week won pays ${WEEK_WIN}; a split week pays that share.</p>
-      <p class="note"><strong>Not counted yet:</strong> +700 to whoever wins the season-long win-loss, and at least +650 to the King of the Hill winner. Both land once there's a winner to give them to.</p>
+      ${
+        payouts.length
+          ? `<p class="note"><strong>Prizes paid:</strong> ${payouts
+              .map((p) => {
+                const who = S.data.players.find((x) => x.id === p.playerId);
+                return `${esc(p.label || "Prize")} — ${esc(who ? who.name : p.playerId)} +${Number(
+                  p.amount || 0
+                )}`;
+              })
+              .join(" · ")}.</p>`
+          : ""
+      }
+      <p class="note"><strong>Not counted:</strong> anything the commissioner hasn't recorded yet — including the season-long win-loss prize, which lands once there's a winner to give it to.</p>
     </section>`;
   }
 
@@ -1485,6 +1702,55 @@
       </section>
 
       <section class="section">
+        <div class="section-head"><div><p class="eyebrow">Commissioner</p><h2>Record a prize</h2></div></div>
+        <div class="panel panel-pad" style="display:flex;flex-direction:column;gap:10px">
+          <div class="row">
+            <div class="field grow"><label for="poWho">Player</label>
+              <select id="poWho">${d.players
+                .filter((p) => p.active)
+                .map((p) => `<option value="${p.id}">${esc(p.name)}</option>`)
+                .join("")}</select></div>
+            <div class="field" style="width:34%"><label for="poAmt">Amount</label>
+              <input id="poAmt" type="tel" inputmode="numeric" placeholder="1100"></div>
+          </div>
+          <div class="field"><label for="poWhat">What for</label>
+            <input id="poWhat" type="text" maxlength="40" placeholder="King of the Hill"></div>
+          <div class="row">
+            <span class="grow note">Adds straight to their Earned Status on the Season tab.</span>
+            <button class="btn" id="addPayout">Record</button>
+          </div>
+          <hr class="rule">
+          <div class="row">
+            <span class="grow note">${
+              d.kothFinal
+                ? `KOTH is settled — won in Week ${d.kothFinal.week}. The board is frozen there.`
+                : "Declare King of the Hill over. The app freezes the board at the week they clinched, so they stop being eliminated for not picking."
+            }</span>
+            ${
+              d.kothFinal
+                ? `<button class="btn ghost" id="reopenKoth">Reopen KOTH</button>`
+                : `<button class="btn ghost" id="closeKoth">Declare winner</button>`
+            }
+          </div>
+          ${
+            (d.payouts || []).length
+              ? `<hr class="rule">${d.payouts
+                  .map((p) => {
+                    const who = d.players.find((x) => x.id === p.playerId);
+                    return `<div class="row"><span class="grow">${esc(
+                      p.label
+                    )} — <strong>${esc(who ? who.name : p.playerId)}</strong> <span class="num" style="color:var(--win)">+${
+                      p.amount
+                    }</span></span>
+                    <button class="btn danger" data-rmpayout="${p.id}" style="padding:6px 10px">Remove</button></div>`;
+                  })
+                  .join("")}`
+              : ""
+          }
+        </div>
+      </section>
+
+      <section class="section">
         <div class="section-head"><h2>Players</h2><span class="eyebrow">${
           d.players.length
         } in the pool</span></div>
@@ -1582,6 +1848,80 @@
         if (el) el.textContent = `${r.players}/${S.data.players.length} on`;
       })
       .catch(() => {});
+
+    const closeK = $("#closeKoth");
+    if (closeK)
+      closeK.onclick = async () => {
+        const who = $("#poWho").value;
+        const name = (d.players.find((p) => p.id === who) || {}).name || who;
+        if (!confirm(`Declare ${name} the King of the Hill winner?`)) return;
+        try {
+          const r = await api("/api/admin", {
+            adminPin: S.adminPin,
+            action: "closeKoth",
+            playerId: who,
+          });
+          toast(`${r.winner} wins KOTH — frozen at Week ${r.week}.`, "info");
+          S.season = null;
+          await load(S.week);
+        } catch (err) {
+          toast(err.message, "bad");
+        }
+      };
+
+    const reopenK = $("#reopenKoth");
+    if (reopenK)
+      reopenK.onclick = async () => {
+        try {
+          await api("/api/admin", { adminPin: S.adminPin, action: "reopenKoth" });
+          S.season = null;
+          await load(S.week);
+        } catch (err) {
+          toast(err.message, "bad");
+        }
+      };
+
+    $("#addPayout").onclick = async (e) => {
+      const amount = Number($("#poAmt").value.trim());
+      if (!Number.isFinite(amount) || amount === 0) return toast("Enter an amount.", "bad");
+      const who = $("#poWho").value;
+      const label = $("#poWhat").value.trim() || "Prize";
+      const name = (d.players.find((p) => p.id === who) || {}).name || who;
+      if (!confirm(`Record ${label} — ${name} +${amount}?`)) return;
+      e.target.disabled = true;
+      try {
+        await api("/api/admin", {
+          adminPin: S.adminPin,
+          action: "addPayout",
+          playerId: who,
+          label,
+          amount,
+        });
+        toast(`Recorded: ${name} +${amount}.`, "info");
+        S.season = null;
+        await load(S.week);
+      } catch (err) {
+        toast(err.message, "bad");
+        e.target.disabled = false;
+      }
+    };
+
+    view.querySelectorAll("[data-rmpayout]").forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm("Remove this prize?")) return;
+        try {
+          await api("/api/admin", {
+            adminPin: S.adminPin,
+            action: "removePayout",
+            payoutId: b.dataset.rmpayout,
+          });
+          S.season = null;
+          await load(S.week);
+        } catch (err) {
+          toast(err.message, "bad");
+        }
+      };
+    });
 
     $("#sendMsg").onclick = async (e) => {
       const message = $("#msgBody").value.trim();
