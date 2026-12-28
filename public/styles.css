@@ -802,3 +802,67 @@ footer {
   .team .abbr { font-size: 19px; }
   .stat-row { grid-template-columns: 1fr 1fr; }
 }
+
+/* ------------------------------------------------------------------ *
+ * Pickem Golf — league switcher and the few rows golf needs.
+ * Everything else reuses the football league's vocabulary.
+ * ------------------------------------------------------------------ */
+
+.leagues {
+  position: sticky;
+  top: 55px;
+  z-index: 20;
+  display: flex;
+  gap: 18px;
+  padding: 0 16px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.leagues + .tabs { top: 95px; }
+
+.league {
+  position: relative;
+  padding: 10px 2px 9px;
+  color: var(--ink-3);
+  font-family: var(--display);
+  font-size: 15px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  text-decoration: none;
+}
+.league:hover { color: var(--ink-2); }
+.league.is-on { color: var(--ink); }
+.league.is-on::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px 2px 0 0;
+}
+
+/* A golfer already used this season, or an event the league can't score. */
+.slate-row.is-used { opacity: .45; }
+.slate-row.is-used strong { text-decoration: line-through; }
+
+.slate-row.is-chosen {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.slate-row:not(.is-used)[data-golfer]:hover { background: var(--surface-2); }
+
+/* Live rows sit flush inside one panel rather than as separate cards. */
+.panel > .leader {
+  border: 0;
+  border-left: 3px solid transparent;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+.panel > .leader + .leader { border-top: 1px solid var(--line); }
+.panel > .leader.result-win { border-left-color: var(--win); background: var(--win-bg); }
+.panel > .leader.result-loss { border-left-color: var(--loss); opacity: .72; }
+
+.slate-row .rank { font-size: 13px; text-align: right; }
